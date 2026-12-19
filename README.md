@@ -10,80 +10,153 @@ has no v4 runs yet. Per-trial rows are in `runs/*/trials.json`; pool with
 
 ## Result in one table
 
-Recipient answers correctly (top-1 equals the recipient's own past-tense form), 60 trials pooled,
-lift = change in log-prob of the correct answer over the bare prompt, 95% bootstrap CI.
+**Interpretation update:** transfer of the donor's *answer* and transfer of the donor's
+*operation-dependent effect on a new operand* are distinct hypotheses. Similar success
+for two different past-tense donors is compatible with the second hypothesis; it is not
+a failure of that hypothesis. The measured result is a mapped causal response, not yet
+proof that the operation itself was executed in the recipient.
+
+Recipient first-token accuracy (top-1 equals the first token of the recipient's own past-tense
+form), 60 trials pooled. Lift = change in log-prob of that token over the bare prompt.
+The 95% intervals below are the original trial-level bootstrap intervals (descriptive;
+repeated words and shared models violate the independence assumption).
 
 | arm | correct | lift (nats) |
 |---|---|---|
 | recipient's own native change | 59/60 | +7.32 [+6.99, +7.64] |
 | transported, same operand | 16/60 | +3.89 [+3.51, +4.27] |
-| **transported, different operand (the test)** | **15/60** | **+3.46 [+3.02, +3.89]** |
-| transported, third operand | 11/60 | +3.15 [+2.67, +3.62] |
+| **transported, different operand (same operation)** | **15/60** | **+3.46 [+3.02, +3.89]** |
+| transported, third operand (same operation) | 11/60 | +3.15 [+2.67, +3.62] |
 | class-level lexical vector (no delta) | 0/60 | -0.68 [-0.92, -0.45] |
 | donor-token lexical vector | 1/60 | -0.37 [-0.70, -0.02] |
 | delta of the other operation (capital) | 0/60 | -1.98 [-2.48, -1.53] |
 | shuffled map | 0/60 | -0.95 [-1.28, -0.64] |
 | random direction | 0/60 | -0.87 [-1.09, -0.63] |
 
-All arms are norm-matched to the recipient's own change.
+All arms are norm-matched to the recipient's own change. This is a recipient-native
+calibration oracle, shared across arms; it is not yet a donor-only deployable transplant.
 
-## What this supports
+## What the five-seed experiment supports
 
-- **Something crosses, and it depends on the map.** The transported delta beats the shuffled
-  map by about 4.4 nats and 15 trials to 0 (McNemar p < 0.001). Per seed the lift is +2.2 to +4.1.
-- **Not the two lexical proxies tried here.** A class-level answer-token vector and a
-  donor-token vector, injected at the same block with the same norm, do not raise the correct
-  answer (0/60 and 1/60, negative lift). Key minus class-level vector: +4.15 nats [+3.74, +4.57].
-- **It is not operand-specific.** Key minus third-operand delta: +0.32 nats [-0.10, +0.72],
-  McNemar p = 0.34. The same-operand delta is no better than a different one (16 vs 15, p = 1.0).
-  Whatever crosses does not carry "which verb", so this is no evidence that the donor's
-  answer crossed. Donor-answer top-1 stays at 0.
-- **About half strength.** Native change gets 59/60; the best transported arm gets about a quarter.
+- **Map-dependent transfer of an operation-associated causal effect.** The transported
+  past-tense delta lifts the recipient's own answer by +3.46 nats (15/60 correct), versus
+  -0.95 nats and 0/60 for the shuffled map. The original seed-0 arms match the pre-v4
+  report exactly. The new controls did not change those measurements.
+- **The same operation survives changing the donor operand.** Same operand (+3.89),
+  different operand (+3.46), and a third operand (+3.15) all help the recipient's own
+  answer. Different donors supplying the same operation are replication/comparison arms,
+  not negatives for operand-independent transfer. Their similarity is compatible with
+  a generic operation signal; it could also be a shared grammatical/output feature.
+- **The wrong-operation contrast is large and consistent.** The capital delta lowers
+  past-tense answer log-probability (-1.98); the different-operand past-tense delta
+  beats it by +5.45 nats on average, in all five seeds. This demonstrates discrimination
+  between the tested interventions, not yet isolation of a transferable algorithm:
+  capital has different inputs and output classes.
+- **Neither tested lexical proxy reproduces the effect.** The class-level vector
+  (-0.68 nats, 0/60) and donor-token vector (-0.37 nats, 1/60) fail this test.
+  The lexical controls were not calibrated to the same causal output pressure in Qwen;
+  their failure cannot exclude stronger lexical/output explanations.
+- **Donor-specific answer transfer is not demonstrated.** The designated donor beats
+  a third operand of the same operation by only +0.32 nats, trial-bootstrap interval
+  [-0.10, +0.72]. Donor-answer top-1 is 0/60. This is a separate question, not a
+  criterion for an operand-independent operation. Absence of a detected difference
+  is not evidence that the two effects are exactly equivalent.
 
-## What this does not show
+### Paired contrasts: repeated words counted once
 
-- **No operand-specific content crossed.** See above. The claim "the recipient executed the
-  donor's operation on the recipient's operand" is not supported.
-- **The lexical controls may be weak controls, not proof of absence.** I never checked that
-  these vectors can raise their own token at this destination block (the lens is a logit-lens
-  stand-in, exact only in the last layers). They reduce the correct answer instead. "Not these
-  proxies" is what holds; "not output pressure" is not established.
-- **The wrong-operation arm goes down (-1.98), below shuffled and random (about -0.9).** It
-  could be operation content, or only push toward capital-city tokens. Not separable here.
-- **The lens split is nearly empty.** The 25 lens vectors hold 6.5% of the delta's squared norm,
-  against 4.8% for a random vector. The lens-part arm gives -1.10 and the remainder +1.06, but
-  with a share this close to random I would not read it as "the verbalizable part does nothing".
-- **Stage A fails.** The transported instruction pulse never makes the recipient correct
-  (0 to 1 of 12 per seed, lift +0.2 to +2.5 nats against +6.4 to +7.7 native).
-- **The pooled n is not 60 independent items.** There are 36 distinct words; many appear 2 or 3
-  times with different donors. Correct answers cluster on the same words across arms (climb,
-  sew, walk, repair, learn), so item difficulty drives a lot. Per-seed tables are the safer read.
-- **The map is moderate.** Held-out standardized R^2 about 0.37 to 0.41. Noun positive control
-  (transported concept retrieved among 40, chance 2.5%): 40 to 65% across seeds, shuffled 0%.
-- **Behavioural boundaries (execute / hand-over) were not found for past tense** (hand-over null).
-- No destination-block sweep, one model pair, one operation, one map type.
+For each of 36 distinct recipient words, average the paired lift difference across
+its appearances before counting which direction wins. These are descriptive
+consistency checks (words/families/seeds are still related), not independent replications.
 
-## Ledger
+| Different-operand past delta vs. | Pooled lift advantage | Equal-weight word means | Words favoring past | Seeds favoring past |
+|---|---:|---:|---:|---:|
+| wrong operation (capital) | +5.45 nats | +5.11 nats | 35/36 | 5/5 |
+| lexical class proxy | +4.15 nats | +4.01 nats | 36/36 | 5/5 |
+| shuffled map | +4.42 nats | +4.01 nats | 35/36 | 5/5 |
+| another past-tense donor | +0.32 nats | +0.42 nats | 25/36 | 5/5 |
 
-| status | item |
+Reproduce from the saved `trials.json` files with the updated `aggregate.py`.
+All five corresponding `report.json` files have empty `gates` arrays. Regression
+checks: `python3.13 -m unittest -v test_aggregate` (no model weights needed).
+
+## Two hypotheses, not one
+
+| Hypothesis | What would support it | Current evidence |
+|---|---|---|
+| Donor-bound answer transfer | Recipient favors the donor's answer; matched donor beats a third donor on donor-specific behavior | Not demonstrated |
+| Operand-independent operation transfer | A mapped delta helps compute the recipient's own answer on a different operand; same-operation donors can behave similarly; effect is selective against wrong operations and validated output-pressure controls | Promising, but not established: map and wrong-operation contrasts pass; lexical controls are incomplete |
+
+The native recipient effect is much stronger (59/60, +7.32 nats). Transported
+effects reach 11–16/60; the log-probability lift is roughly half the native lift.
+Those are different metrics.
+
+## Limits and open questions
+
+- **Output pressure has not been ruled out.** The lexical vectors use final-layer
+  unembedding directions, not actual layer-specific Jacobian sensitivities. In
+  particular, the failed lexical controls need positive validation at the injection
+  layer, and matched measured output effects in the donor, not just matched vector norms.
+- **The approximate lens split is inconclusive.** 25 logit-lens vectors explain
+  6.5% of the squared donor-delta norm vs 4.8% for a random vector. The transported
+  component (-1.10) and remainder (+1.06) do not establish where the effect resides.
+- **Stage A is weak:** the early instruction pulse produces 0 to 1 correct first
+  tokens per seed and +0.2 to +2.5 nats, against +6.4 to +7.7 native. The late
+  response, not the early instruction, is the current positive result.
+- **First-token scoring is not exact answer scoring.** In two of the 15 transported
+  different-operand hits the first token is a prefix of the expected form
+  (`craw` for `crawled`, `sew` for `sewed`). Full answer sequence scoring is needed.
+- **No crisp past-tense hand-over boundary** was found; native source/destination
+  selection is not evidence of cross-model circuit equivalence.
+- One pair of models, one main operation, one map type, no destination-block sweep.
+  The map is moderate (held-out standardized R² ~0.37–0.41); noun retrieval is
+  40–65% across seeds versus 0% shuffled.
+
+## Research ledger
+
+| Status | Finding |
 |---|---|
-| verified | transported delta > shuffled / random map, past tense, 5 seeds |
-| verified | class-level and donor-token lexical vectors do NOT reproduce it |
-| verified | effect is operand-independent at this n (CI includes 0) |
-| open | whether it is output pressure the proxies failed to capture |
-| open | capital-of with the v4 arms, other maps, other destination blocks |
-| open | any operand-specific transport (nothing seen so far) |
-| code-checked only | `controls.py` maths and plumbing on tiny random models, not on Qwen |
+| verified in saved runs | mapped past-tense causal deltas > shuffled/random directions and the capital intervention |
+| verified in saved runs | same-operation benefit survives changing the donor operand |
+| verified in saved runs | two simple lexical proxies do not reproduce the effect |
+| open | shared executable operation versus grammatical/output feature or other readout pressure |
+| open | genuine abstract instruction transport at earlier blocks and donor-bound answer transfer |
+| open | functional circuit correspondence, other operations/models, and donor-only scaling |
 
-## Next experiments, in order
+## Next experiments: stay inside the transformer
 
-1. Positive control for the lexical arms: show they raise their own token at the destination block (if not, move them to the last layers).
-2. Same five seeds for capital, then pool.
-3. A destination-block sweep.
-4. Only then: anything operand-specific.
+1. **Actual Jacobian controls.** Use backpropagated output sensitivities at the
+   tested layers (or validate a finite-difference approximation), not unembedding
+   alone. Match the measured causal output pressure in Qwen before mapping.
+   Show that the lexical controls actually raise the intended targets in Qwen and
+   measure their effects in SmolLM at the same destination.
+2. **Same operands, different operations.** Compare past tense, present participle
+   and other inflections on the same held-out stems; include irregular verbs and
+   complete sequence scoring. This separates operation selection from unrelated
+   output categories more sharply than past vs capital. Run the existing capital
+   v4 arms as a cross-task check too.
+3. **Destination-block sweep and circuit intervention.** Test the response at
+   earlier and later recipient boundaries with independently calibrated maps.
+   Ablate or patch specific downstream attention-head/MLP contributions; compare
+   their effects for the real and output-matched lexical deltas. Ask whether the
+   recipient's native computational machinery is required for the transfer.
+4. **No recipient-native strength oracle.** Select injection scale on validation
+   families only, then freeze it for held-out test operands. Replicate across
+   model families before making any universal claim.
 
-Related: Gurnee, Sofroniew et al. 2026 (Anthropic), the Jacobian lens paper. Its logit-lens remark
-is the reason the lens split here is only a stand-in.
+### Literature context
+
+- Gurnee, Sofroniew et al., [Verbalizable Representations Form a Global Workspace
+  in Language Models](https://arxiv.org/abs/2607.15495), §§2.1, 2.4, 3.2:
+  Jacobian-lens directions include effects of downstream layers; implicit
+  grammatical tense can guide predictions without its label appearing in the lens.
+  That motivates testing the actual computation, not replacing it with unembedding.
+- Murphy & Brostow, [The Platonic Representation Hypothesis in Jacobian-Space](https://arxiv.org/abs/2611.33304):
+  cross-model output-sensitivity alignment. A J-space map and a residual-state
+  alignment are not interchangeable.
+- Lee et al., [Shared Global and Local Geometry of Language Model Embeddings](https://arxiv.org/abs/2503.21073):
+  cross-model steering is prior art. The present question is narrower:
+  transplant of task-induced changes through a task-agnostic residual map,
+  with the recipient producing an answer for a different operand.
 
 ---
 
@@ -91,26 +164,27 @@ is the reason the lens split here is only a stand-in.
 
 v3 showed that a late Qwen delta, sent through a frozen map that never saw the
 task, raises SmolLM's correct answer (past tense: +4.1 nats, shuffled map +0.1),
-but that a third operand's delta does almost as well (+3.9). So something
-map-dependent and operand-independent crosses. v4 asks what.
+and a third operand's delta does almost as well (+3.9). This is compatible with
+an operand-independent effect. v4 asks what kind of signal crosses.
 
 New Stage B arms, all norm-matched to the recipient's native change, all sent
 through the same frozen map:
 
-| arm | what it is | what it rules out |
+| arm | what it is | question it addresses |
 |---|---|---|
-| `same_operand` | Qwen's delta for the recipient's own operand | ceiling for "can an answer cross at all" |
-| `transported_donor` | Qwen's delta, different operand | **the test** |
+| `same_operand` | Qwen's delta for the recipient's own operand | effect of matching the operand |
+| `transported_donor` | Qwen's delta, different operand | transfer of the same operation-associated effect |
+| `transported_other` | Qwen's delta, third operand, same operation | robustness to choice of donor; donor-specific binding contrast |
 | `wrong_operation` | Qwen's delta from the other operation | operation specificity |
-| `lexical_class` | mean unembedding vector of the answer class, no delta at all | **pure class-level output pressure** |
+| `lexical_class` | mean unembedding vector of the answer class, no delta at all | approximate class-level output-pressure proxy |
 | `lexical_donor_token` | unembedding vector of the donor's one answer token | token-specific bias toward the donor's answer |
 | `jspace_part_donor` / `nonjspace_part_donor` | the delta split into a sparse non-negative combination of 25 lens vectors, and the rest | whether the effect rides on the verbalizable part |
 
-`lexical_class` is the control the data asks for: because a wrong donor works as
-well as the matched one, a control that only pushes the donor's own token would
-miss the pattern. If `lexical_class` reproduces the effect, no operation crossed,
-only pressure toward a kind of token, which the noun control already shows
-crosses.
+`lexical_class` tests whether a simple class-level pressure proxy can reproduce
+the effect. If it does, it provides a sufficient alternative explanation for
+this metric; if it fails, stronger validated output-pressure controls remain
+necessary. Similar effects from two same-operation donors are not negative
+evidence for operand-independent transfer.
 
 The lens split is a logit-lens stand-in for the Jacobian lens of Gurnee,
 Sofroniew et al. (2026), which averages the true Jacobian; the logit lens is its
@@ -126,8 +200,9 @@ python3.13 aggregate.py --op past --map ridge
 ```
 
 `aggregate.py` runs paired exact McNemar tests and bootstrap CIs, keeps only the
-latest run per seed, and prints the per-seed table. Pooled items repeat across
-seeds and share two models, so read the per-seed table first.
+latest run per seed/model pair, and prints the per-seed table and paired
+contrasts averaged by distinct word. Pooled items repeat across seeds and share
+two models, so the trial-level intervals and p-values are descriptive.
 
 The run prints `NO READING` rather than a verdict when a gate failed or the
 recipient's own change reaches under 40%.
@@ -191,10 +266,10 @@ Finnish–English protocol exactly. Chance 2.5%.
 |---|---|
 | transported ≫ shuffled, untransported | the map works; now the operation result means something |
 | transported ≈ shuffled | the map is broken; **any** operation null is uninformative |
-| nouns transport, operation does not | **that is the real result** — the keys are shared, the verbs are not |
+| nouns transport, operation effect does not | no evidence for operation transport under this map and intervention; alternative layers/maps may still matter |
 
-The third row is the outcome worth having. It cannot be claimed without the
-first column.
+The noun control is necessary for interpreting a negative result, but passing
+it does not establish that the map preserves every operation-relevant direction.
 
 ## Run
 
@@ -306,6 +381,6 @@ test the hypothesis.
 
 ## Unchanged
 
-One seed, one split, first answer tokens, one operation per run. Qwen's own
-B20–21 result still predicts Stage A pass / Stage B null, and that prediction is
-only testable once the noun control is green.
+Each run uses one seed, one split, first answer tokens and one operation. The
+original Stage A pass / Stage B null prediction did not hold for past tense:
+the current effect is stronger in Stage B. See the five-seed results at the top.

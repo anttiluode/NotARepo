@@ -7,8 +7,8 @@ Two tests, both on held-out operand families:
 
   Stage A  transport the instruction pulse       -> shared instruction geometry
   Stage B  transport the pulse's induced change  -> shared causal-response geometry
-           (recipient runs country X, donor ran country Y; does the recipient
-            answer Y's capital?)
+           (recipient runs operand X, donor ran operand Y; distinguish the
+            recipient's own answer from the donor's bound answer)
 
 The alignment is fitted on ordinary prose only, at boundaries selected by
 within-model validation (or explicit overrides). CKA is a held-out diagnostic,
@@ -1056,8 +1056,8 @@ def main(a):
     kinds = [
         ("own_recipient_change",   "SmolLM's own pulse (ceiling)"),
         ("same_operand",           "Qwen delta, SAME operand, through the map"),
-        ("transported_donor",      "Qwen delta, DIFFERENT operand, through the map   <- the test"),
-        ("transported_other",      "Qwen delta, a third operand"),
+        ("transported_donor",      "Qwen delta, same operation / DIFFERENT operand"),
+        ("transported_other",      "Qwen delta, same operation / third operand"),
         ("wrong_operation",        "Qwen delta from the OTHER operation"),
         ("lexical_class",          "Qwen unembedding mean over the answer CLASS (no delta)"),
         ("lexical_donor_token",    "Qwen unembedding row of the donor's one answer token"),
@@ -1070,24 +1070,24 @@ def main(a):
         st = stageB[arm]
         print(f"  {arm:22s} {round(st['rec_hit'] * n):>4d}/{n:<4d} "
               f"{st['mean_rec_lp'] - b0:+8.2f}   {what}", flush=True)
-    key, cls = stageB["transported_donor"], stageB["lexical_class"]
-    shuf, oth = stageB["shuffled_map_donor"], stageB["transported_other"]
+    key = stageB["transported_donor"]
     ceil = stageB["own_recipient_change"]
     if report.get("gates") or ceil["rec_hit"] < 0.4:
         print("  -> NO READING: a gate failed or the recipient's own change does not reach "
               "40%, so there is nothing to compare against", flush=True)
-    elif key["mean_rec_lp"] - shuf["mean_rec_lp"] < 1.0 and key["rec_hit"] <= shuf["rec_hit"]:
-        print("  -> nothing map-dependent crossed: the real map does no better than the "
-              "shuffled one", flush=True)
     else:
-        lines = []
-        lines.append("beats the shuffled map")
-        if cls["rec_hit"] >= key["rec_hit"] and cls["mean_rec_lp"] >= key["mean_rec_lp"] - 0.5:
-            lines.append("BUT class-level output pressure with no computation in it does as well")
-        if oth["rec_hit"] >= key["rec_hit"] and oth["mean_rec_lp"] >= key["mean_rec_lp"] - 0.5:
-            lines.append("and a third operand's delta does as well (not donor-specific)")
-        print("  -> " + "; ".join(lines) + ". Pool seeds with aggregate.py before reading it.",
-              flush=True)
+        print("  Paired lift contrasts (different-operand delta minus control):", flush=True)
+        for arm in ("wrong_operation", "shuffled_map_donor", "lexical_class",
+                    "lexical_donor_token", "transported_other", "same_operand"):
+            difference = key["mean_rec_lp"] - stageB[arm]["mean_rec_lp"]
+            print(f"    vs {arm:22s} {difference:+.2f} nats", flush=True)
+        print("  Different same-operation donors may produce similar effects if the "
+              "operation-associated response transfers independently of the operand.", flush=True)
+        print("  Donor-answer binding is a separate hypothesis; a third operand is "
+              "not a negative control for generic operation transfer.", flush=True)
+        print("  Lexical arms are approximate, unvalidated output-pressure proxies. "
+              "Wrong operations can also differ in answer categories. Pool seeds; "
+              "these contrasts alone do not prove executable operation transfer.", flush=True)
     print(f"  (chance for the donor's answer: {report['chance_donor_hit']:.0%}; "
           f"per-trial rows are in trials.json)", flush=True)
     if report["gates"]:
