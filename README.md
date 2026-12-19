@@ -1,3 +1,55 @@
+# v4: what KIND of thing crossed?
+
+v3 showed that a late Qwen delta, sent through a frozen map that never saw the
+task, raises SmolLM's correct answer (past tense: +4.1 nats, shuffled map +0.1),
+but that a third operand's delta does almost as well (+3.9). So something
+map-dependent and operand-independent crosses. v4 asks what.
+
+New Stage B arms, all norm-matched to the recipient's native change, all sent
+through the same frozen map:
+
+| arm | what it is | what it rules out |
+|---|---|---|
+| `same_operand` | Qwen's delta for the recipient's own operand | ceiling for "can an answer cross at all" |
+| `transported_donor` | Qwen's delta, different operand | **the test** |
+| `wrong_operation` | Qwen's delta from the other operation | operation specificity |
+| `lexical_class` | mean unembedding vector of the answer class, no delta at all | **pure class-level output pressure** |
+| `lexical_donor_token` | unembedding vector of the donor's one answer token | token-specific bias toward the donor's answer |
+| `jspace_part_donor` / `nonjspace_part_donor` | the delta split into a sparse non-negative combination of 25 lens vectors, and the rest | whether the effect rides on the verbalizable part |
+
+`lexical_class` is the control the data asks for: because a wrong donor works as
+well as the matched one, a control that only pushes the donor's own token would
+miss the pattern. If `lexical_class` reproduces the effect, no operation crossed,
+only pressure toward a kind of token, which the noun control already shows
+crosses.
+
+The lens split is a logit-lens stand-in for the Jacobian lens of Gurnee,
+Sofroniew et al. (2026), which averages the true Jacobian; the logit lens is its
+J = I case and that paper reports it tracks the J-lens only in the last several
+layers. A lens share is only meaningful beside the random-vector baseline the
+run prints next to it.
+
+Per-trial rows are saved in `trials.json`. Run seeds, then pool:
+
+```
+for %s in (0 1 2 3 4) do python3.13 crossmodel.py --map ridge --calib-file calib.txt --op past --wrong-op capital --seed %s
+python3.13 aggregate.py --op past --map ridge
+```
+
+`aggregate.py` runs paired exact McNemar tests and bootstrap CIs, keeps only the
+latest run per seed, and prints the per-seed table. Pooled items repeat across
+seeds and share two models, so read the per-seed table first.
+
+The run prints `NO READING` rather than a verdict when a gate failed or the
+recipient's own change reaches under 40%.
+
+Not included: a sweep of the recipient destination block. Plumbing was tested on
+random-weight models only; the maths in `controls.py` was checked against
+`scipy.optimize.nnls` (agrees to 1e-16) and against logit gain along the lens
+vector versus random directions (wins 4/4).
+
+---
+
 # Cross-model causal-response transport — v3
 
 v2's boundary finding worked. Its **map** did not. v3 changes only the map and

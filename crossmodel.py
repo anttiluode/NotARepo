@@ -28,6 +28,7 @@ import torch.nn.functional as F
 from transformers import AutoTokenizer, AutoModelForCausalLM, AutoConfig
 
 from calibration import anchor_count, calibration_samples, capture_mib
+from controls import donor_controls
 
 # ---------------------------------------------------------------- data
 
@@ -697,7 +698,7 @@ def main(a):
 
     rel = RELATIONS[a.op]
     fit_items, val_items, test_items, fit_f, val_f, test_f = split_families(rel, a.seed)
-    wrong_fit, _, _, _, _, _ = split_families(RELATIONS[a.wrong_op], a.seed)
+    wrong_fit, _, wrong_test, _, _, _ = split_families(RELATIONS[a.wrong_op], a.seed)
     print(f"op={a.op}  fit={fit_f}  val={val_f}  test={test_f} "
           f"({len(fit_items)}/{len(val_items)}/{len(test_items)} items)", flush=True)
 
@@ -768,6 +769,20 @@ def main(a):
     tgt_A = torch.tensor([A.first_tok(y) for _, y, _ in test_items])
     self_hit = float((logit_A.argmax(-1) == tgt_A).float().mean())
     print(f"  donor answers its own pulsed test frames: {self_hit:.0%}", flush=True)
+
+    # Lexical-pressure controls, built in the donor's own space (see controls.py).
+    test_tok = {A.first_tok(y) for _, y, _ in test_items}
+    class_ids = sorted({A.first_tok(y) for _, y, _ in fit_items + val_items} - test_tok)
+    w_frames = [zero(wrong_test[i % len(wrong_test)][0], CUES[a.wrong_op])
+                for i in range(len(test_items))]
+    cw, _ = A.run(w_frames, capture=(dst_A,))
+    pw, _ = A.run(w_frames, capture=(dst_A,), inject=(src_A, delta_A_wrong.to(device)))
+    ctrlA = donor_controls(A, D_A, tgt_A, class_ids, pw[dst_A] - cw[dst_A], a.jk)
+    share = ctrlA["jshare"]
+    rshare = ctrlA["jshare_random"]
+    print(f"  lens-vector part of the donor delta: {sum(share)/len(share):.1%} of its squared "
+          f"norm vs {sum(rshare)/len(rshare):.1%} for a random vector (k={a.jk}, logit-lens "
+          f"stand-in); class vector from {len(class_ids)} fit/val answer tokens", flush=True)
 
     report["donor"] = dict(model=a.donor, blocks=A.n, hidden=A.h, source=src_A, dest=dst_A,
                            few_shot_acc=accA, pulse=pA["pulse_meta"],
@@ -936,13 +951,16 @@ def main(a):
         "untransported": match_norm(dA, delta_B),
     }
     _, lg = B.run(bare_B)
-    stageA = {"bare": summarise(score_rows(lg, tgt_B, don_tok, B), tgt_B, don_tok)}
+    rows0 = score_rows(lg, tgt_B, don_tok, B)
+    trialsA = {"bare": rows0}
+    stageA = {"bare": summarise(rows0, tgt_B, don_tok)}
     for arm, v in arms_A.items():
         rows = []
         for s0 in range(0, len(bare_B), a.batch):
             sl = slice(s0, s0 + a.batch)
             _, l2 = B.run(bare_B[sl], inject=(src_B, v.to(device)))
             rows.extend(score_rows(l2, tgt_B[sl], don_tok[sl], B))
+        trialsA[arm] = rows
         stageA[arm] = summarise(rows, tgt_B, don_tok)
     for arm, s in stageA.items():
         print(f"  {arm:18s} hit {s['rec_hit']:5.0%}  "
@@ -966,18 +984,44 @@ def main(a):
         "random_direction": match_norm(noise, own_B),
         "untransported_donor": match_norm(D_A[donors].to(torch.float32), own_B),
     }
-    stageB = {"bare": summarise(score_rows(bare_logits, tgt_B, don_tok, B), tgt_B, don_tok)}
+    # --- what KIND of thing crossed? every arm below is norm-matched to own_B ---
+    tr = lambda v: apply_delta(align[dst_A], v.to(torch.float32))
+    n_items = len(test_items)
+    arms_B.update({
+        "same_operand": match_norm(T, own_B),                       # Qwen ran THIS operand
+        "wrong_operation": match_norm(tr(ctrlA["D_wrong"]), own_B), # Qwen ran the other op
+        "lexical_donor_token": match_norm(tr(ctrlA["donor_tok"])[donors], own_B),
+        "lexical_class": match_norm(tr(ctrlA["class_vec"][None].expand(n_items, -1)), own_B),
+        "jspace_part_donor": match_norm(tr(ctrlA["jcomp"])[donors], own_B),
+        "nonjspace_part_donor": match_norm(tr(ctrlA["jrest"])[donors], own_B),
+    })
+    rows0 = score_rows(bare_logits, tgt_B, don_tok, B)
+    trialsB = {"bare": rows0}
+    stageB = {"bare": summarise(rows0, tgt_B, don_tok)}
     for arm, v in arms_B.items():
         rows = []
         for s0 in range(0, len(test_items), a.batch):
             sl = slice(s0, s0 + a.batch)
             _, l2 = B.run(bare_B[sl], inject=(dst_B, v[sl].to(device)))
             rows.extend(score_rows(l2, tgt_B[sl], don_tok[sl], B))
+        trialsB[arm] = rows
         stageB[arm] = summarise(rows, tgt_B, don_tok)
     for arm, s in stageB.items():
         print(f"  {arm:22s} donor {s['don_hit']:5.0%}  recipient {s['rec_hit']:5.0%}  "
               f"margin {s['mean_margin']:+.2f}", flush=True)
     report["stage_B"] = stageB
+    report["lexical_controls"] = dict(
+        jspace_variance_share=ctrlA["jshare"], jspace_share_random=ctrlA["jshare_random"],
+        k=a.jk, class_tokens=len(class_ids),
+        note="logit-lens stand-in for Jacobian-lens vectors; all arms norm-matched to "
+             "the recipient's native change, not to equal pressure in the donor")
+    (out / "trials.json").write_text(json.dumps(dict(
+        config=dict(op=a.op, map=a.map, seed=a.seed, donor=a.donor, recipient=a.recipient),
+        items=[dict(word=x, answer=y, family=f, donor=int(donors[i]), other=int(others[i]),
+                    rec_tok=int(tgt_B[i]), don_tok=int(don_tok[i]),
+                    donor_word=test_items[donors[i]][0], donor_answer=test_items[donors[i]][1])
+               for i, (x, y, f) in enumerate(test_items)],
+        stage_A=trialsA, stage_B=trialsB), default=str), encoding="utf-8")
     report["chance_donor_hit"] = 1.0 / max(1, len(set(tgt_B.tolist())))
 
     def peak(d):
@@ -1004,11 +1048,48 @@ def main(a):
     tmp.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     tmp.replace(target)
     (out / "partial_report.json").unlink(missing_ok=True)
-    key = stageB["transported_donor"]["don_hit"]
-    ctrl = max(stageB[k]["don_hit"] for k in
-               ("transported_other", "shuffled_map_donor", "random_direction"))
-    print(f"\nVERDICT  transported donor answer {key:.0%}  best control {ctrl:.0%}  "
-          f"chance {report['chance_donor_hit']:.0%}", flush=True)
+    n = stageB["bare"]["n"]
+    b0 = stageB["bare"]["mean_rec_lp"]
+    print(f"\nWHAT CROSSED?  Stage B, recipient's OWN operand (n={n}); every arm norm-matched",
+          flush=True)
+    print(f"  {'arm':22s} {'correct':>9s} {'lift':>9s}   built from", flush=True)
+    kinds = [
+        ("own_recipient_change",   "SmolLM's own pulse (ceiling)"),
+        ("same_operand",           "Qwen delta, SAME operand, through the map"),
+        ("transported_donor",      "Qwen delta, DIFFERENT operand, through the map   <- the test"),
+        ("transported_other",      "Qwen delta, a third operand"),
+        ("wrong_operation",        "Qwen delta from the OTHER operation"),
+        ("lexical_class",          "Qwen unembedding mean over the answer CLASS (no delta)"),
+        ("lexical_donor_token",    "Qwen unembedding row of the donor's one answer token"),
+        ("jspace_part_donor",      "delta's lens-vector part only"),
+        ("nonjspace_part_donor",   "delta minus its lens-vector part"),
+        ("shuffled_map_donor",     "same delta, shuffled map"),
+        ("random_direction",       "random"),
+    ]
+    for arm, what in kinds:
+        st = stageB[arm]
+        print(f"  {arm:22s} {round(st['rec_hit'] * n):>4d}/{n:<4d} "
+              f"{st['mean_rec_lp'] - b0:+8.2f}   {what}", flush=True)
+    key, cls = stageB["transported_donor"], stageB["lexical_class"]
+    shuf, oth = stageB["shuffled_map_donor"], stageB["transported_other"]
+    ceil = stageB["own_recipient_change"]
+    if report.get("gates") or ceil["rec_hit"] < 0.4:
+        print("  -> NO READING: a gate failed or the recipient's own change does not reach "
+              "40%, so there is nothing to compare against", flush=True)
+    elif key["mean_rec_lp"] - shuf["mean_rec_lp"] < 1.0 and key["rec_hit"] <= shuf["rec_hit"]:
+        print("  -> nothing map-dependent crossed: the real map does no better than the "
+              "shuffled one", flush=True)
+    else:
+        lines = []
+        lines.append("beats the shuffled map")
+        if cls["rec_hit"] >= key["rec_hit"] and cls["mean_rec_lp"] >= key["mean_rec_lp"] - 0.5:
+            lines.append("BUT class-level output pressure with no computation in it does as well")
+        if oth["rec_hit"] >= key["rec_hit"] and oth["mean_rec_lp"] >= key["mean_rec_lp"] - 0.5:
+            lines.append("and a third operand's delta does as well (not donor-specific)")
+        print("  -> " + "; ".join(lines) + ". Pool seeds with aggregate.py before reading it.",
+              flush=True)
+    print(f"  (chance for the donor's answer: {report['chance_donor_hit']:.0%}; "
+          f"per-trial rows are in trials.json)", flush=True)
     if report["gates"]:
         print("GATES FAILED -- this run does not test the hypothesis:", flush=True)
         for g in report["gates"]:
@@ -1039,6 +1120,8 @@ def parse(argv=None):
                    help="whitened: rotation on z-scored coords (default). "
                         "ridge: reduced-rank ridge. procrustes: v2 raw rotation.")
     p.add_argument("--rank", type=int, default=256, help="rank for --map ridge")
+    p.add_argument("--jk", type=int, default=25,
+                   help="lens tokens per delta for the verbalizable/non-verbalizable split")
     p.add_argument("--calib-file", default=None,
                    help="plain text, one sentence per line. Must not contain the task.")
     p.add_argument("--max-calib", type=int, default=20000,
