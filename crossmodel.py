@@ -10,9 +10,9 @@ Two tests, both on held-out operand families:
            (recipient runs country X, donor ran country Y; does the recipient
             answer Y's capital?)
 
-The alignment is an orthogonal map fitted on ordinary prose only, at a layer
-correspondence chosen by CKA on a held-out calibration split, then frozen.
-Nothing about the operation touches the fit.
+The alignment is fitted on ordinary prose only, at boundaries selected by
+within-model validation (or explicit overrides). CKA is a held-out diagnostic,
+not a layer selector. Nothing about the operation touches the map fit.
 
 One command:
     python3.13 crossmodel.py --donor Qwen/Qwen3-1.7B --recipient HuggingFaceTB/SmolLM2-1.7B
@@ -26,6 +26,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from transformers import AutoTokenizer, AutoModelForCausalLM, AutoConfig
+
+from calibration import anchor_count, calibration_samples, capture_mib
 
 # ---------------------------------------------------------------- data
 
@@ -343,25 +345,48 @@ class Net:
 
     @torch.inference_mode()
     def word_states(self, sentences, blocks, batch=8):
-        """Residual at the LAST sub-token of every whitespace word.
-        Gives model-independent anchors without assuming a shared tokenizer."""
-        per_block = {b: [] for b in blocks}
+        """Residual at the LAST sub-token of each whitespace word.
+
+        Preallocate the exact float32 CPU matrices and gather only the
+        requested positions in each hook. Do not retain full per-layer
+        sequence tensors and do not concatenate a second copy at the end.
+        The base transformer is sufficient; no vocabulary logits are needed.
+        """
+        blocks = sorted(set(blocks))
+        total = anchor_count(sentences)
+        if not total or not blocks:
+            raise ValueError("word_states requires nonempty anchors and blocks")
+        per_block = {b: torch.empty((total, self.h), dtype=torch.float32, device="cpu")
+                     for b in blocks}
+        cursor = 0
         for s in range(0, len(sentences), batch):
             chunk = sentences[s:s + batch]
             ids, _, _ = self.ids(chunk)
-            store, handles = {}, []
+            positions = [self.word_positions(text) for text in chunk]
+            if any(len(pos) != len(text.split()) for text, pos in zip(chunk, positions)):
+                raise RuntimeError("word-anchor count mismatch")
+            row = torch.tensor([r for r, pos in enumerate(positions) for _ in pos],
+                               dtype=torch.long, device=self.device)
+            col = torch.tensor([p for pos in positions for p in pos],
+                               dtype=torch.long, device=self.device)
+            end = cursor + len(col)
+            handles = []
+            def capture(b):
+                def hook(_mod, _args, output):
+                    hidden = output[0] if isinstance(output, tuple) else output
+                    per_block[b][cursor:end].copy_(hidden[row, col].float().cpu())
+                return hook
             try:
                 for b in blocks:
-                    handles.append(self.layers[b].register_forward_hook(self._cap_hook(store, b)))
-                self.net(ids, use_cache=False)
+                    handles.append(self.layers[b].register_forward_hook(capture(b)))
+                self.m(ids, use_cache=False)
             finally:
                 for h in handles:
                     h.remove()
-            for r, text in enumerate(chunk):
-                pos = self.word_positions(text)
-                for b in blocks:
-                    per_block[b].append(store[b][r, pos].float().cpu())
-        return {b: torch.cat(v) for b, v in per_block.items()}
+            cursor = end
+        if cursor != total:
+            raise RuntimeError(f"captured {cursor} anchors, expected {total}")
+        return per_block
 
     def word_positions(self, text):
         """Index of the final sub-token of each whitespace word."""
@@ -387,9 +412,16 @@ class Net:
 def cka(X, Y):
     X = X - X.mean(0, keepdim=True)
     Y = Y - Y.mean(0, keepdim=True)
-    xy = (X.T @ Y).pow(2).sum()
-    xx = (X.T @ X).pow(2).sum().sqrt()
-    yy = (Y.T @ Y).pow(2).sum().sqrt()
+    # Equivalent linear CKA in sample space, cheaper for a small diagnostic
+    # grid than repeated hidden-width square matrix products.
+    if X.shape[0] < min(X.shape[1], Y.shape[1]):
+        gx, gy = X @ X.T, Y @ Y.T
+        xy = (gx * gy).sum()
+        xx, yy = gx.norm(), gy.norm()
+    else:
+        xy = (X.T @ Y).pow(2).sum()
+        xx = (X.T @ X).pow(2).sum().sqrt()
+        yy = (Y.T @ Y).pow(2).sum().sqrt()
     return float(xy / (xx * yy + 1e-12))
 
 
@@ -683,16 +715,30 @@ def main(a):
             raise SystemExit("too few clean calibration lines; supply a larger corpus")
         sentences = kept
     rng0 = np.random.default_rng(a.seed + 5)
-    sentences = [sentences[i] for i in rng0.permutation(len(sentences))][:a.max_calib]
-    ncal = max(1, len(sentences) * 3 // 4)
-    cal_fit, cal_held = sentences[:ncal], sentences[ncal:]
-    anchors = sum(len(x.split()) for x in cal_fit)
-    print(f"alignment anchors: ~{anchors} word positions from {len(cal_fit)} lines "
-          f"(task words filtered out)", flush=True)
+    sentences = [sentences[i] for i in rng0.permutation(len(sentences))]
+    try:
+        cal_fit, cal_held, cal_grid, cal_info = calibration_samples(
+            sentences, a.max_calib, a.fit_anchors, a.held_anchors,
+            a.grid_anchors, a.max_line_words)
+    except ValueError as exc:
+        raise SystemExit(f"calibration: {exc}") from exc
+    print(f"alignment fit: {cal_info['anchors']:,} / "
+          f"{cal_info['available_fit_anchors']:,} available word positions "
+          f"({cal_info['fit_lines']} lines); held-out: {cal_info['held_anchors']:,}; "
+          f"CKA diagnostic: {cal_info['grid_anchors']:,}", flush=True)
 
     report = dict(config=vars(a), device=device,
                   families=dict(fit=fit_f, val=val_f, test=test_f),
-                  calib=dict(fit_lines=len(cal_fit), held_lines=len(cal_held), anchors=anchors))
+                  calib=cal_info)
+    def checkpoint(phase):
+        # Keep valid completed phases even if a later allocation or model fails.
+        target = out / "partial_report.json"
+        tmp = out / "partial_report.tmp"
+        tmp.write_text(json.dumps(dict(report, status="partial", completed_phase=phase),
+                                  indent=2, default=str), encoding="utf-8")
+        tmp.replace(target)
+
+    checkpoint("calibration_selected")
     cue = CUES[a.op]
 
     # ---------------- donor ----------------
@@ -715,11 +761,6 @@ def main(a):
     delta_A_wrong = dW[src_A]
 
     A_blocks = sorted({src_A, dst_A})
-    A_cal_fit = A.word_states(cal_fit, A_blocks, a.batch)
-    A_cal_held = A.word_states(cal_held, A_blocks, a.batch)
-    A_grid = A.word_states(cal_held, list(range(A.n)), a.batch)
-    noun_A = {b: noun_signatures(A, b, NOUNS, a.batch) for b in A_blocks}
-
     bare_A = [zero(x, cue) for x, _, _ in test_items]
     clean_A, _ = A.run(bare_A, capture=(dst_A,))
     puls_A, logit_A = A.run(bare_A, capture=(dst_A,), inject=(src_A, delta_A.to(device)))
@@ -732,6 +773,16 @@ def main(a):
                            few_shot_acc=accA, pulse=pA["pulse_meta"],
                            pulse_norm=float(delta_A.norm()), pulsed_self_hit=self_hit,
                            native_scan=pA["native_scan"], transplant_scan=pA["transplant_scan"])
+    checkpoint("donor_profile")
+    print(f"  donor calibration capture (fit + held + small grid, "
+          f"{len(A_blocks)} blocks): "
+          f"{capture_mib(cal_info['anchors'] + cal_info['held_anchors'] + cal_info['grid_anchors'], len(A_blocks), A.h):.0f} MiB CPU matrices",
+          flush=True)
+    A_cal_fit = A.word_states(cal_fit, A_blocks, a.batch)
+    A_cal_held = A.word_states(cal_held, A_blocks, a.batch)
+    A_grid = A.word_states(cal_grid, A_blocks, a.batch) if cal_grid else {}
+    noun_A = {b: noun_signatures(A, b, NOUNS, a.batch) for b in A_blocks}
+    checkpoint("donor_calibration")
     donor_blocks = A.n
     A.free(); del A
 
@@ -771,13 +822,25 @@ def main(a):
         print(f"  !! {g}", flush=True)
 
     # ---------------- alignment, reported standardized ----------------
-    B_grid = B.word_states(cal_held, list(range(B.n)), a.batch)
-    grid = {}
-    for bA in A_blocks:
-        As, st = standardize(A_grid[bA])
-        grid[f"A{bA}"] = {str(bB): round(cka(As, standardize(B_grid[bB])[0]), 4)
-                          for bB in range(B.n)}
+    checkpoint("recipient_profile")
     B_blocks = sorted({src_B, dst_B})
+    grid = {}
+    if cal_grid:
+        # All recipient layers are only needed on the SMALL CKA diagnostic
+        # sample. Only the two donor boundaries are ever read from A_grid.
+        print(f"  recipient CKA grid: "
+              f"{capture_mib(cal_info['grid_anchors'], B.n, B.h):.0f} MiB CPU matrices",
+              flush=True)
+        B_grid = B.word_states(cal_grid, list(range(B.n)), a.batch)
+        for bA in A_blocks:
+            As, _ = standardize(A_grid[bA])
+            grid[f"A{bA}"] = {str(bB): round(cka(As, standardize(B_grid[bB])[0]), 4)
+                              for bB in range(B.n)}
+        del B_grid, As
+    del A_grid
+    print(f"  recipient calibration capture (fit + held, {len(B_blocks)} blocks): "
+          f"{capture_mib(cal_info['anchors'] + cal_info['held_anchors'], len(B_blocks), B.h):.0f} MiB CPU matrices",
+          flush=True)
     B_cal_fit = B.word_states(cal_fit, B_blocks, a.batch)
     B_cal_held = B.word_states(cal_held, B_blocks, a.batch)
 
@@ -808,6 +871,8 @@ def main(a):
 
     report["alignment"] = dict(map=a.map, rank=a.rank, held_out_quality=qual,
                                standardized_cka_grid=grid)
+    del A_cal_fit, A_cal_held, B_cal_fit, B_cal_held, P, Y, Ps, Ys
+    checkpoint("alignment")
 
     # ---------------- positive control: does this map carry NOUNS? ----------
     # Your bridges track says concepts transport across models. If they do not
@@ -835,6 +900,7 @@ def main(a):
             "so an operation null says nothing about operations")
         print("    !! concepts do not transport through this map", flush=True)
 
+    checkpoint("noun_control")
     bare_B = [zero(x, cue) for x, _, _ in test_items]
     tgt_B = torch.tensor([B.first_tok(y) for _, y, _ in test_items])
     donors, others = pair_donors(tgt_B.tolist(), a.seed)
@@ -882,6 +948,7 @@ def main(a):
         print(f"  {arm:18s} hit {s['rec_hit']:5.0%}  "
               f"{s['mean_rec_lp'] - stageA['bare']['mean_rec_lp']:+6.2f} nats vs bare", flush=True)
     report["stage_A"] = stageA
+    checkpoint("stage_A")
 
     # ---------------- Stage B ----------------
     print("\nStage B  transport the induced change (donor ran a different operand)", flush=True)
@@ -931,7 +998,12 @@ def main(a):
           f"(B{br['execute_peak']}/{br['blocks']}), hands over at {br['handover_depth']}")
     print(f"            gap peak->handover: {bd['gap_blocks']} vs {br['gap_blocks']} blocks", flush=True)
 
-    (out / "report.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+    report["status"] = "complete"
+    target = out / "report.json"
+    tmp = out / "report.tmp"
+    tmp.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+    tmp.replace(target)
+    (out / "partial_report.json").unlink(missing_ok=True)
     key = stageB["transported_donor"]["don_hit"]
     ctrl = max(stageB[k]["don_hit"] for k in
                ("transported_other", "shuffled_map_donor", "random_direction"))
@@ -951,7 +1023,8 @@ def parse(argv=None):
     p.add_argument("--donor", default="Qwen/Qwen3-1.7B")
     p.add_argument("--recipient", default="HuggingFaceTB/SmolLM2-1.7B")
     p.add_argument("--op", default="capital", choices=list(CUES))
-    p.add_argument("--wrong-op", default="past", choices=list(CUES))
+    p.add_argument("--wrong-op", default=None, choices=list(CUES),
+                   help="distinct wrong-operation control (default: the other task)")
     p.add_argument("--source", type=int, default=-1, help="override donor source block")
     p.add_argument("--dest", type=int, default=-1, help="override donor dest block")
     p.add_argument("--rsource", type=int, default=-1, help="override recipient source block")
@@ -968,12 +1041,32 @@ def parse(argv=None):
     p.add_argument("--rank", type=int, default=256, help="rank for --map ridge")
     p.add_argument("--calib-file", default=None,
                    help="plain text, one sentence per line. Must not contain the task.")
-    p.add_argument("--max-calib", type=int, default=20000)
+    p.add_argument("--max-calib", type=int, default=20000,
+                   help="maximum candidate lines before separate anchor caps")
+    p.add_argument("--fit-anchors", type=int, default=16384,
+                   help="maximum fit word positions (default 16384)")
+    p.add_argument("--held-anchors", type=int, default=4096,
+                   help="maximum held-out word positions (default 4096)")
+    p.add_argument("--grid-anchors", type=int, default=512,
+                   help="maximum held-out CKA word positions; 0 skips grid (default 512)")
+    p.add_argument("--max-line-words", type=int, default=96,
+                   help="limit words per calibration forward-pass sentence")
     p.add_argument("--batch", type=int, default=8)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out", default="runs")
     p.add_argument("--tiny", action="store_true", help="random weights, plumbing check only")
-    return p.parse_args(argv)
+    a = p.parse_args(argv)
+    if a.wrong_op is None:
+        a.wrong_op = next(op for op in CUES if op != a.op)
+    if a.wrong_op == a.op:
+        p.error("--wrong-op must differ from --op")
+    if a.batch < 1:
+        p.error("--batch must be positive")
+    if a.max_calib < 2 or min(a.fit_anchors, a.held_anchors) < 2:
+        p.error("need >=2 candidate lines, fit anchors and held-out anchors")
+    if a.grid_anchors < 0 or a.grid_anchors == 1 or a.max_line_words < 1:
+        p.error("--grid-anchors must be 0 or >=2; --max-line-words must be positive")
+    return a
 
 
 if __name__ == "__main__":

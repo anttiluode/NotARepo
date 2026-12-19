@@ -69,7 +69,7 @@ python3.13 makecalib.py
 python3.13 crossmodel.py --calib-file calib.txt --map whitened
 ```
 
-`makecalib.py` pulls wikitext-2 via `datasets` (`pip install datasets`), or
+`makecalib.py` pulls the Salesforce/wikitext parquet export via `huggingface_hub` and `pyarrow`, or
 takes your own text with `--from-files a.txt b.txt`. You do not need to clean
 it: **crossmodel.py drops every calibration line that mentions a task operand,
 answer, cue word or control noun**, and reports how many it dropped. Wikitext is
@@ -83,6 +83,72 @@ marginal.
 
 Anchor count is the binding constraint. On the tiny plumbing models, going from
 ~780 to ~4100 anchors moved standardized R² from −0.30 to +0.62.
+
+## Large calibration corpus: bounded RAM (Dec 19 fix)
+
+The full WikiText run crashed in `A.word_states(cal_held, all_layers)` with
+`DefaultCPUAllocator: not enough memory`. It was storing hundreds of thousands
+of word states at multiple blocks, then storing the held-out states again for
+all 28 blocks. The tiny failed allocation in the traceback was merely the last
+allocation after RAM was exhausted; the GPU and model load had succeeded.
+
+The checked-in `calib.txt` already contains the downloaded prose. **No need to
+run makecalib again.** Pull the updated code and run the same command:
+
+```bat
+python3.13 crossmodel.py --calib-file calib.txt --map whitened
+python3.13 crossmodel.py --calib-file calib.txt --map ridge --rank 256
+```
+
+Defaults now cap **word anchors**, not just lines:
+
+| Sample | Maximum | Stored blocks per model |
+|---|---:|---|
+| Fit | 16,384 | two native boundaries |
+| Held-out quality | 4,096 | two native boundaries |
+| CKA diagnostic | 512 | two donor / all recipient blocks |
+
+At hidden size 2048, the fit + held-out captures cost 320 MiB per model,
+and the 24-block recipient grid costs 96 MiB. These are capture matrix sizes,
+not a bound on total process RAM (map fitting, model, and temporary tensors
+also need memory). Both tokenizers receive the same deterministically selected
+prose. The split is made before limiting samples; no fit rows enter the held-out
+sets. Extraction preallocates CPU matrices, gathers the exact word positions in
+each hook, and invokes the base transformer without the output vocabulary head.
+The CKA grid is a diagnostic: boundaries are still selected by native behavior,
+and fit/quality samples are independent of its row cap.
+
+If memory is tight, try:
+
+```bat
+python3.13 crossmodel.py --calib-file calib.txt --map ridge --rank 256 --fit-anchors 8192 --held-anchors 2048 --grid-anchors 0 --batch 4
+```
+
+If RAM allows and the held-out map is still weak, try `--fit-anchors 32768`.
+Increasing the cap raises CPU matrix memory; `--batch` independently controls
+the forward-pass memory. `--max-calib` still limits the number of candidate
+lines before the anchor caps; `--max-line-words` (96) bounds long lines.
+`--grid-anchors 0` skips only the optional CKA diagnostic.
+
+A `partial_report.json` is saved after each major phase, so the boundary
+profiles survive a later error. A successful run writes the final `report.json`
+and removes the partial file. Reports include actual selected and available
+anchor counts. Do not treat partial reports as completed transport tests.
+
+**Existing real runs:** the small ridge run
+[`20261219-142340_crossmodel`](runs/20261219-142340_crossmodel/report.json)
+passed the current gates: standardized held-out R² .246/.185 and noun
+retrieval 6/40 vs shuffled 1/40 and untransported 0/40. Native SmolLM2 capital
+pulse hit 16/17 test items, while transported instruction and transported
+donor answer both hit 0/17. The positive noun bridge is weak, especially on
+only 40 candidates and one seed, so the result is evidence about this
+particular map and task, not a verdict on Platonic operations. The larger
+calibration is meant to strengthen that control.
+
+**Regression checks:** `python3.13 -m unittest -v test_calibration` tests the
+large-corpus budget, exact word counts, line split, and optionally tiny-model
+capture equivalence and linear CKA (no weight downloads). For `--op past`,
+the default wrong-operation control is now capital, not past itself.
 
 ## Gates
 
