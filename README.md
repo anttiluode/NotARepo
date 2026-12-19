@@ -1,3 +1,92 @@
+# Cross-model computation transport: Qwen3-1.7B -> SmolLM2-1.7B
+
+Does a causal change fitted inside one model still DO something inside another, through a
+map that never saw the task? Setup: the donor (Qwen3-1.7B) runs an operation; its change is
+sent through a frozen linear map (fitted on ordinary prose only) into the recipient
+(SmolLM2-1.7B), which is asked a different operand. Everything below is **past tense, ridge map
+(rank 256), 5 seeds, 12 trials per seed, runs `20261219-154221` to `-154620`**. Capital-of
+has no v4 runs yet. Per-trial rows are in `runs/*/trials.json`; pool with
+`python3.13 aggregate.py --op past --map ridge`.
+
+## Result in one table
+
+Recipient answers correctly (top-1 equals the recipient's own past-tense form), 60 trials pooled,
+lift = change in log-prob of the correct answer over the bare prompt, 95% bootstrap CI.
+
+| arm | correct | lift (nats) |
+|---|---|---|
+| recipient's own native change | 59/60 | +7.32 [+6.99, +7.64] |
+| transported, same operand | 16/60 | +3.89 [+3.51, +4.27] |
+| **transported, different operand (the test)** | **15/60** | **+3.46 [+3.02, +3.89]** |
+| transported, third operand | 11/60 | +3.15 [+2.67, +3.62] |
+| class-level lexical vector (no delta) | 0/60 | -0.68 [-0.92, -0.45] |
+| donor-token lexical vector | 1/60 | -0.37 [-0.70, -0.02] |
+| delta of the other operation (capital) | 0/60 | -1.98 [-2.48, -1.53] |
+| shuffled map | 0/60 | -0.95 [-1.28, -0.64] |
+| random direction | 0/60 | -0.87 [-1.09, -0.63] |
+
+All arms are norm-matched to the recipient's own change.
+
+## What this supports
+
+- **Something crosses, and it depends on the map.** The transported delta beats the shuffled
+  map by about 4.4 nats and 15 trials to 0 (McNemar p < 0.001). Per seed the lift is +2.2 to +4.1.
+- **Not the two lexical proxies tried here.** A class-level answer-token vector and a
+  donor-token vector, injected at the same block with the same norm, do not raise the correct
+  answer (0/60 and 1/60, negative lift). Key minus class-level vector: +4.15 nats [+3.74, +4.57].
+- **It is not operand-specific.** Key minus third-operand delta: +0.32 nats [-0.10, +0.72],
+  McNemar p = 0.34. The same-operand delta is no better than a different one (16 vs 15, p = 1.0).
+  Whatever crosses does not carry "which verb", so this is no evidence that the donor's
+  answer crossed. Donor-answer top-1 stays at 0.
+- **About half strength.** Native change gets 59/60; the best transported arm gets about a quarter.
+
+## What this does not show
+
+- **No operand-specific content crossed.** See above. The claim "the recipient executed the
+  donor's operation on the recipient's operand" is not supported.
+- **The lexical controls may be weak controls, not proof of absence.** I never checked that
+  these vectors can raise their own token at this destination block (the lens is a logit-lens
+  stand-in, exact only in the last layers). They reduce the correct answer instead. "Not these
+  proxies" is what holds; "not output pressure" is not established.
+- **The wrong-operation arm goes down (-1.98), below shuffled and random (about -0.9).** It
+  could be operation content, or only push toward capital-city tokens. Not separable here.
+- **The lens split is nearly empty.** The 25 lens vectors hold 6.5% of the delta's squared norm,
+  against 4.8% for a random vector. The lens-part arm gives -1.10 and the remainder +1.06, but
+  with a share this close to random I would not read it as "the verbalizable part does nothing".
+- **Stage A fails.** The transported instruction pulse never makes the recipient correct
+  (0 to 1 of 12 per seed, lift +0.2 to +2.5 nats against +6.4 to +7.7 native).
+- **The pooled n is not 60 independent items.** There are 36 distinct words; many appear 2 or 3
+  times with different donors. Correct answers cluster on the same words across arms (climb,
+  sew, walk, repair, learn), so item difficulty drives a lot. Per-seed tables are the safer read.
+- **The map is moderate.** Held-out standardized R^2 about 0.37 to 0.41. Noun positive control
+  (transported concept retrieved among 40, chance 2.5%): 40 to 65% across seeds, shuffled 0%.
+- **Behavioural boundaries (execute / hand-over) were not found for past tense** (hand-over null).
+- No destination-block sweep, one model pair, one operation, one map type.
+
+## Ledger
+
+| status | item |
+|---|---|
+| verified | transported delta > shuffled / random map, past tense, 5 seeds |
+| verified | class-level and donor-token lexical vectors do NOT reproduce it |
+| verified | effect is operand-independent at this n (CI includes 0) |
+| open | whether it is output pressure the proxies failed to capture |
+| open | capital-of with the v4 arms, other maps, other destination blocks |
+| open | any operand-specific transport (nothing seen so far) |
+| code-checked only | `controls.py` maths and plumbing on tiny random models, not on Qwen |
+
+## Next experiments, in order
+
+1. Positive control for the lexical arms: show they raise their own token at the destination block (if not, move them to the last layers).
+2. Same five seeds for capital, then pool.
+3. A destination-block sweep.
+4. Only then: anything operand-specific.
+
+Related: Gurnee, Sofroniew et al. 2026 (Anthropic), the Jacobian lens paper. Its logit-lens remark
+is the reason the lens split here is only a stand-in.
+
+---
+
 # v4: what KIND of thing crossed?
 
 v3 showed that a late Qwen delta, sent through a frozen map that never saw the
